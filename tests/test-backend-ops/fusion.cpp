@@ -376,6 +376,49 @@ struct test_softcap : public test_case {
     }
 };
 
+// GGML_OP_SCALE + GGML_UNARY_OP_TANH + GGML_OP_SCALE + GGML_UNARY_OP_RELU + GGML_OP_SQR
+// (the clamped squared ReLU of NemoChonk/Nemotron FFNs: build_relu_clamp + ggml_sqr)
+struct test_softcap_relu_sqr : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    float limit;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SOFTCAP_RELU_SQR";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, ne, limit);
+    }
+
+    test_softcap_relu_sqr(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {10, 10, 10, 10},
+            float limit = 16.0f)
+        : type(type), ne(ne), limit(limit) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_set_param(a);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, a, 1.0f / limit)), limit);
+        out = ggml_sqr(ctx, ggml_relu(ctx, out));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            // reach past the clamp on both sides
+            init_tensor_uniform(t, -3.0f * limit, 3.0f * limit);
+        }
+    }
+};
+
 // GGML_OP_NORM + GGML_OP_MUL + GGML_OP_ADD
 struct test_norm_mul_add : public test_case {
     const ggml_type type;
@@ -4192,6 +4235,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     } // view test
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 50.0f));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {10, 10, 10, 10}, 16.0f));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {1001, 3, 7, 1}, 2.0f));
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {
@@ -4821,6 +4866,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 #endif
 
 void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // NemoChonk expert activation of one 2048-token batch: 4096 x 10 experts used
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {4096, 10, 2048, 1}, 16.0f));
+    test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {4096, 10, 2048, 1}, 16.0f));
+
 
     // RMS_NORM and fused variants at decode and prefill shapes
     for (int64_t n_tokens : {1, 512}) {
