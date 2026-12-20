@@ -4656,6 +4656,13 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {4, 2, 1, 70000}, 4, 0, 1));
     // transposed b with ne[2] > 65535 (tiled launch limit in z)
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {4, 8, 70000, 1}, 4, 0, 16));
+    // DeltaNet/Mamba convolution input: concat(conv_state [3, C, n_seqs], transpose(qkv)), the tiled CUDA/HIP path
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I8}) {
+        test_cases.emplace_back(new test_concat(type, {3, 16896, 1, 1}, 512, 0, 16));
+        test_cases.emplace_back(new test_concat(type, {3, 1000, 2, 1}, 37, 0, 16));
+        test_cases.emplace_back(new test_concat(type, {5, 33, 3, 1}, 65, 0, 16));
+        test_cases.emplace_back(new test_concat(type, {3, 100, 1, 1}, 15, 0, 16));
+    }
 
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         test_cases.emplace_back(new test_concat(type, {64, 4, 512, 1}, 512, 2, 0));
@@ -5017,6 +5024,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 #endif
 
 void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // DeltaNet convolution input of one 512-token prefill batch (NemoChonk: 16896 channels)
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 16896, 1, 1}, 512, 0, 16));
+
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
