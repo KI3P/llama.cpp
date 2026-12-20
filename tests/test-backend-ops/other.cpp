@@ -5026,6 +5026,7 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // DeltaNet convolution input of one 512-token prefill batch (NemoChonk: 16896 channels)
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 16896, 1, 1}, 512, 0, 16));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 16896, 1, 1}, 2048, 0, 16));
 
 
     test_cases.emplace_back(new test_timestep_embedding());

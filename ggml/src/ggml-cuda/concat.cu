@@ -257,62 +257,61 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 // dim 0 concat where src1 is transposed (its dim 1 is the contiguous one), e.g. the DeltaNet/Mamba
 // convolution input: concat(conv_state [d_conv-1, C], transpose(qkv [C, T])) -> [d_conv-1+T, C].
 // The generic kernel walks dst rows, so neighbouring threads read src1 C elements apart and every
-// read is its own cache line. This one moves 32x32 tiles through shared memory, reading src1 along
+// read is its own cache line. This one moves tiles through shared memory, reading src1 along
 // its contiguous dim and writing dst along its own.
-#define CONCAT_T_TT   64 // tile extent along t (contiguous in dst)
-#define CONCAT_T_TC   32 // tile extent along c (contiguous in src1)
-#define CONCAT_T_ROWS 8
+#define CONCAT_T_THREADS 256
 
-template <typename T>
-static __global__ void __launch_bounds__(CONCAT_T_TC*CONCAT_T_ROWS)
+// TT: tile extent along t (contiguous in dst), TC: along c (contiguous in src1)
+template <typename T, int TT, int TC>
+static __global__ void __launch_bounds__(CONCAT_T_THREADS)
     concat_dim0_transposed_src1(
         const char * __restrict__ src0, const char * __restrict__ src1, char * __restrict__ dst,
         const int64_t ne00, const int64_t ne10, const int64_t ne1, const int64_t ne2,
         const uint64_t nb01, const uint64_t nb02,
         const uint64_t nb10, const uint64_t nb12,
         const uint64_t nb1,  const uint64_t nb2) {
-    __shared__ T tile[CONCAT_T_TT][CONCAT_T_TC + 1];
+    static_assert(CONCAT_T_THREADS % TT == 0 && CONCAT_T_THREADS % TC == 0, "bad tile");
+    __shared__ T tile[TT][TC + 1];
 
-    const int tx = threadIdx.x; // 0..CONCAT_T_TC-1
-    const int ty = threadIdx.y; // 0..CONCAT_T_ROWS-1
-    const int64_t t0 = (int64_t) blockIdx.x*CONCAT_T_TT; // position along src1 dim 0 (dst dim 0 after ne00)
-    const int64_t c0 = (int64_t) blockIdx.y*CONCAT_T_TC; // position along dim 1
+    const int lin = threadIdx.x;
+    const int64_t t0 = (int64_t) blockIdx.x*TT; // position along src1 dim 0 (dst dim 0 after ne00)
+    const int64_t c0 = (int64_t) blockIdx.y*TC; // position along dim 1
 
     for (int64_t i2 = blockIdx.z; i2 < ne2; i2 += gridDim.z) {
-        // read: consecutive tx -> consecutive c, contiguous in src1
+        // read: consecutive threads -> consecutive c, contiguous in src1
+        {
+            const int c  = lin % TC;
+            const int j0 = lin / TC;
 #pragma unroll
-        for (int j = ty; j < CONCAT_T_TT; j += CONCAT_T_ROWS) {
-            const int64_t t = t0 + j;
-            const int64_t c = c0 + tx;
-            if (t < ne10 && c < ne1) {
-                tile[j][tx] = *(const T *) (src1 + t*nb10 + c*sizeof(T) + i2*nb12);
+            for (int j = j0; j < TT; j += CONCAT_T_THREADS / TC) {
+                const int64_t t = t0 + j;
+                if (t < ne10 && c0 + c < ne1) {
+                    tile[j][c] = *(const T *) (src1 + t*nb10 + (c0 + c)*sizeof(T) + i2*nb12);
+                }
             }
         }
         __syncthreads();
 
-        // write: the 256 threads cover CONCAT_T_TT consecutive t of 4 rows c at a time, contiguous in dst
-        constexpr int nthreads = CONCAT_T_TC*CONCAT_T_ROWS;
-        constexpr int rows_per_pass = nthreads / CONCAT_T_TT;
-        const int lin = ty*CONCAT_T_TC + tx;
-        const int tt  = lin % CONCAT_T_TT;
-        const int cr  = lin / CONCAT_T_TT;
+        // write: consecutive threads -> consecutive t, contiguous in dst
+        {
+            const int tt = lin % TT;
+            const int j0 = lin / TT;
 #pragma unroll
-        for (int j = cr; j < CONCAT_T_TC; j += rows_per_pass) {
-            const int64_t c = c0 + j;
-            const int64_t t = t0 + tt;
-            if (t < ne10 && c < ne1) {
-                *(T *) (dst + (ne00 + t)*sizeof(T) + c*nb1 + i2*nb2) = tile[tt][j];
+            for (int j = j0; j < TC; j += CONCAT_T_THREADS / TT) {
+                const int64_t c = c0 + j;
+                const int64_t t = t0 + tt;
+                if (t < ne10 && c < ne1) {
+                    *(T *) (dst + (ne00 + t)*sizeof(T) + c*nb1 + i2*nb2) = tile[tt][j];
+                }
             }
         }
 
         // the first column of tiles also copies src0 (ne00 is small: d_conv - 1)
         if (blockIdx.x == 0) {
-            for (int j = ty; j < CONCAT_T_TC; j += CONCAT_T_ROWS) {
-                const int64_t c = c0 + j;
-                if (c >= ne1) {
-                    continue;
-                }
-                for (int64_t i0 = tx; i0 < ne00; i0 += CONCAT_T_TC) {
+            for (int e = lin; e < TC*ne00; e += CONCAT_T_THREADS) {
+                const int64_t c  = c0 + e / ne00;
+                const int64_t i0 = e % ne00;
+                if (c < ne1) {
                     *(T *) (dst + i0*sizeof(T) + c*nb1 + i2*nb2) = *(const T *) (src0 + i0*sizeof(T) + c*nb01 + i2*nb02);
                 }
             }
@@ -327,13 +326,14 @@ static bool concat_dim0_transposed_src1_cuda(const ggml_tensor * src0, const ggm
             src1->nb[0] <= sizeof(T) || src1->ne[0] < 16) {
         return false;
     }
-    const dim3 block(CONCAT_T_TC, CONCAT_T_ROWS, 1);
-    const dim3 grid((src1->ne[0] + CONCAT_T_TT - 1)/CONCAT_T_TT, (dst->ne[1] + CONCAT_T_TC - 1)/CONCAT_T_TC,
-                    std::min<int64_t>(dst->ne[2], 65535));
+    // wide tiles along c: the reads of src1 (1 KiB per row) decide the speed once it no longer fits in the cache
+    constexpr int TT = 16;
+    constexpr int TC = 256;
+    const dim3 grid((src1->ne[0] + TT - 1)/TT, (dst->ne[1] + TC - 1)/TC, std::min<int64_t>(dst->ne[2], 65535));
     if (grid.y > 65535) {
         return false;
     }
-    concat_dim0_transposed_src1<T><<<grid, block, 0, stream>>>(
+    concat_dim0_transposed_src1<T, TT, TC><<<grid, CONCAT_T_THREADS, 0, stream>>>(
         (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
         src0->ne[0], src1->ne[0], dst->ne[1], dst->ne[2],
         src0->nb[1], src0->nb[2],
