@@ -1093,57 +1093,91 @@ static __device__ __forceinline__ void mmq_few_wmma(mmq_few_tile_c & C, const in
 // The decoders write sub-block s of the row to b[8], the int32 at index i holds the values [4i, 4i + 4).
 // One WMMA uses b + 4*hh + i0, with i0 = (4 - MMQ_FEW_WMMA_NE)*(l/16) the offset of the values of the lane.
 
-template <ggml_type type, bool half>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x, const int4 * y, float (&sum)[8]) {
+// The src0 data of one Q4_K/Q5_K unit in registers, so that the next unit can be loaded while the current one is computed.
+template <ggml_type type>
+struct mmq_few_wmma_x_q45 {
+    int4 hdr;                                   // dm and the 12 scale bytes
+    int4 qs[8];
+    int4 qh[type == GGML_TYPE_Q5_K ? 2 : 1];    // Q5_K only
+};
+
+template <ggml_type type>
+static __device__ __forceinline__ void mmq_few_wmma_load_x_q45_K(const char * x, mmq_few_wmma_x_q45<type> & xr) {
     using block_t = std::conditional_t<type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
     const block_t * bx = (const block_t *) __builtin_assume_aligned(x, 16);
+    xr.hdr = *(const int4 *) bx;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        xr.qs[k] = ((const int4 *) bx->qs)[k];
+    }
+    if constexpr (type == GGML_TYPE_Q5_K) {
+        xr.qh[0] = ((const int4 *) bx->qh)[0];
+        xr.qh[1] = ((const int4 *) bx->qh)[1];
+    }
+}
 
-    const int4  hdr       = *(const int4 *) bx; // dm and the 12 scale bytes
-    const int   scales[3] = {hdr.y, hdr.z, hdr.w};
+static __device__ __forceinline__ int mmq_few_int4_get(const int4 & v, const int i) {
+    return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
+}
+
+// Software-pipelined Q4_K/Q5_K unit: the src1 fragments are loaded 2 sub-blocks ahead and the next src0 unit is loaded after
+// the last src1 fragment of this unit. Loads complete in order, so a load issued before the fragment of a sub-block would be
+// waited for together with it.
+template <ggml_type type, bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(
+        const mmq_few_wmma_x_q45<type> & xr, const int4 * y, float (&sum)[8], const char * x_next, mmq_few_wmma_x_q45<type> & xn) {
+    const int   scales[3] = {xr.hdr.y, xr.hdr.z, xr.hdr.w};
     const int   sc[2]     = {unpack_scales_q45_K(scales, 0), unpack_scales_q45_K(scales, 1)};
     const int   mn[2]     = {unpack_scales_q45_K(scales, 2), unpack_scales_q45_K(scales, 3)};
-    const float2 dm       = __half22float2(bx->dm);
+    const float2 dm       = __half22float2(*(const half2 *) &xr.hdr.x);
 
     [[maybe_unused]] int qh[8]; // Q5_K: bit s holds the high bit of sub-block s
     if constexpr (type == GGML_TYPE_Q5_K) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            qh[i] = get_int_b4(bx->qh, i);
+            qh[i] = mmq_few_int4_get(xr.qh[i/4], i % 4);
         }
     }
 
     float sum_d[8] = {0.0f};
     float sum_m[8] = {0.0f};
     const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+
+    constexpr int dist = 2;
+    mmq_few_wmma_y yr[dist + 1];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        int qs[8];
+    for (int s = 0; s < dist; ++s) {
+        yr[s] = mmq_few_wmma_load_y<half>(y, s);
+    }
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        if (s + dist < 8) {
+            yr[(s + dist) % (dist + 1)] = mmq_few_wmma_load_y<half>(y, s + dist);
+        }
+        if (s == 7 - dist && x_next) {
+            mmq_few_wmma_load_x_q45_K<type>(x_next, xn);
+        }
+        const int j = s/2;
+        int b[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            qs[i] = get_int_b4(bx->qs + 32*j, i);
+            const int q = mmq_few_int4_get(xr.qs[2*j + i/4], i % 4);
+            b[i] = (q >> (4*(s % 2))) & 0x0F0F0F0F;
+            if constexpr (type == GGML_TYPE_Q5_K) {
+                b[i] |= ((qh[i] >> s) & 0x01010101) << 4;
+            }
         }
-#pragma unroll
-        for (int s = 2*j; s < 2*j + 2; ++s) {
-            int b[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                b[i] = (qs[i] >> (4*(s % 2))) & 0x0F0F0F0F;
-                if constexpr (type == GGML_TYPE_Q5_K) {
-                    b[i] |= ((qh[i] >> s) & 0x01010101) << 4;
-                }
-            }
-            const int   ls = (sc[s/4] >> (8*(s % 4))) & 0xFF;
-            const float m  = (mn[s/4] >> (8*(s % 4))) & 0xFF;
+        const int   ls = (sc[s/4] >> (8*(s % 4))) & 0xFF;
+        const float m  = (mn[s/4] >> (8*(s % 4))) & 0xFF;
 
-            const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
-            mmq_few_tile_c C;
-            mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
-            mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
+        const mmq_few_wmma_y & yf = yr[s % (dist + 1)];
+        mmq_few_tile_c C;
+        mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
+        mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
 #pragma unroll
-            for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]*ls);
-                sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
-            }
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]*ls);
+            sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
         }
     }
 #pragma unroll
@@ -1234,7 +1268,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, cons
     if constexpr (type == GGML_TYPE_IQ4_NL) {
         mmq_few_wmma_vec_dot_iq4_nl<half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
-        mmq_few_wmma_vec_dot_q45_K<type, half>(x, y, sum);
+        static_assert(type == GGML_TYPE_COUNT, "Q4_K and Q5_K are pipelined in mul_mat_q_few_wmma");
     } else if constexpr (type == GGML_TYPE_Q6_K) {
         mmq_few_wmma_vec_dot_q6_K<half>(x, y, sum);
     } else {
@@ -1272,8 +1306,28 @@ static __global__ void mul_mat_q_few_wmma(
     const char * xr = x + int64_t(min(row0 + int(threadIdx.x) % 16, nrows_x - 1))*stride_row_x;
 
     float sum[8] = {0.0f};
-    for (int iu = threadIdx.y; iu < nunits; iu += nwarps) {
-        mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum);
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+        // load the next unit of the warp while the current one is computed
+        mmq_few_wmma_x_q45<type> xc;
+        int iu = threadIdx.y;
+        if (iu < nunits) {
+            mmq_few_wmma_load_x_q45_K<type>(xr + int64_t(iu)*unit_size, xc);
+        }
+        for (; iu < nunits; iu += nwarps) {
+            // 16 columns: double buffering src0 as well spills registers
+            mmq_few_wmma_x_q45<type> xn;
+            const char * x_next = half && iu + nwarps < nunits ? xr + int64_t(iu + nwarps)*unit_size : nullptr;
+            mmq_few_wmma_vec_dot_q45_K<type, half>(xc, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum, x_next, xn);
+            if constexpr (half) {
+                xc = xn;
+            } else if (iu + nwarps < nunits) {
+                mmq_few_wmma_load_x_q45_K<type>(xr + int64_t(iu + nwarps)*unit_size, xc);
+            }
+        }
+    } else {
+        for (int iu = threadIdx.y; iu < nunits; iu += nwarps) {
+            mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum);
+        }
     }
 
     // reduce the sums over the warps

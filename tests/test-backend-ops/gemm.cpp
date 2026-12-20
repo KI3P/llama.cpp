@@ -1166,6 +1166,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // Few-column Q4_K/Q5_K (RDNA WMMA path) with a unit count that the warps do not split evenly
+    for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+        for (int n : {3, 8, 9, 16}) {
+            for (int64_t k : {9*256, 26*256}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1023, n, k, { 1, 1 }, { 1, 1 }));
+            }
+        }
+    }
+
     // The SYCL backend picks between one and two output rows per subgroup by row count when there
     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
     // sides of that boundary, including an odd row count above it for the row-pair tail.
@@ -1963,6 +1972,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 #endif
 
 void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // Muse Glimmer 1.5 30B dense projections (Q4_K) at speculative verification sizes: {m, k}
+    for (auto [m, k] : std::initializer_list<std::pair<int64_t, int64_t>>{{4096, 6656}, {256, 6656}, {6656, 4096}, {19968, 6656}, {6656, 19968}}) {
+        for (int64_t n : {1, 2, 3, 4, 8, 12, 16, 512, 2048}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+        }
+    }
+
     // NemoChonk experts: 512 MXFP4 experts, 10 used, latent 4096 <-> 768, per prefill batch size
     for (int64_t n : {512, 1024, 2048, 4096}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true,  768, n, 4096)); // up
