@@ -419,6 +419,90 @@ struct test_softcap_relu_sqr : public test_case {
     }
 };
 
+// hyper-connection write: ADD(MUL_MAT(w, u), MUL_MAT(mix, streams)), streams [n_stream, n] with the stream index fastest
+struct test_hc_write : public test_case {
+    const ggml_type type_mix;
+    const int64_t n_stream;
+    const int64_t n;
+    const bool swap; // ADD(mix x streams, w x u) instead
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_WRITE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        // the CPU rounds the F32 streams to type_mix's type for the product
+        return type_mix == GGML_TYPE_F32 ? 1e-7 : 5e-4;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_mix, n_stream, n, swap);
+    }
+
+    test_hc_write(ggml_type type_mix = GGML_TYPE_BF16, int64_t n_stream = 3, int64_t n = 3072, bool swap = false)
+        : type_mix(type_mix), n_stream(n_stream), n(n), swap(swap) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * mix     = ggml_new_tensor_2d(ctx, type_mix, n_stream, n_stream);
+        ggml_tensor * streams = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_stream, n);
+        ggml_tensor * w       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_stream);
+        ggml_tensor * u       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
+        ggml_set_name(mix, "mix");
+        ggml_set_name(streams, "streams");
+        ggml_set_name(w, "w");
+        ggml_set_name(u, "u");
+
+        ggml_tensor * out = swap ? ggml_add(ctx, ggml_mul_mat(ctx, mix, streams), ggml_mul_mat(ctx, w, u))
+                                 : ggml_add(ctx, ggml_mul_mat(ctx, w, u), ggml_mul_mat(ctx, mix, streams));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// hyper-connection read: MUL(RMS_NORM(RESHAPE(MUL_MAT(r, streams))), weight)
+struct test_hc_read : public test_case {
+    const ggml_type type_r;
+    const int64_t n_stream;
+    const int64_t n_embd;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_READ";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        // the CPU rounds the F32 streams to type_r's type for the product
+        return type_r == GGML_TYPE_F32 ? 1e-7 : 5e-4;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_r, n_stream, n_embd, n_tokens);
+    }
+
+    test_hc_read(ggml_type type_r = GGML_TYPE_F32, int64_t n_stream = 3, int64_t n_embd = 3072, int64_t n_tokens = 1)
+        : type_r(type_r), n_stream(n_stream), n_embd(n_embd), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * r       = ggml_new_tensor_2d(ctx, type_r, n_stream, 1);
+        ggml_tensor * streams = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_stream, n_embd*n_tokens);
+        ggml_tensor * weight  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+        ggml_set_name(r, "r");
+        ggml_set_name(streams, "streams");
+        ggml_set_name(weight, "weight");
+
+        ggml_tensor * sum = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, r, streams), n_embd, n_tokens);
+        ggml_tensor * out = ggml_mul(ctx, ggml_rms_norm(ctx, sum, 1e-5f), weight);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_NORM + GGML_OP_MUL + GGML_OP_ADD
 struct test_norm_mul_add : public test_case {
     const ggml_type type;
@@ -4236,6 +4320,17 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     } // view test
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 50.0f));
     test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {10, 10, 10, 10}, 16.0f));
+    for (ggml_type t : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (bool swap : {false, true}) {
+            test_cases.emplace_back(new test_hc_write(t, 3, 3072, swap));
+            test_cases.emplace_back(new test_hc_write(t, 4, 3072*5 + 7, swap));
+        }
+        test_cases.emplace_back(new test_hc_read(t, 3, 3072, 1));
+        test_cases.emplace_back(new test_hc_read(t, 3, 3072, 9));
+        test_cases.emplace_back(new test_hc_read(t, 2, 1000, 33));
+        test_cases.emplace_back(new test_hc_read(t, 4, 4096, 17));
+        test_cases.emplace_back(new test_hc_read(t, 3, 5000, 12));
+    }
     test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {1001, 3, 7, 1}, 2.0f));
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
@@ -4866,6 +4961,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 #endif
 
 void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // NemoChonk hyper-connections: one decoded token and one 2048-token batch
+    for (int64_t t : {1, 2048}) {
+        test_cases.emplace_back(new test_hc_write(GGML_TYPE_BF16, 3, 3072*t));
+        test_cases.emplace_back(new test_hc_read(GGML_TYPE_F32, 3, 3072, t));
+    }
     // NemoChonk expert activation of one 2048-token batch: 4096 x 10 experts used
     test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {4096, 10, 2048, 1}, 16.0f));
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {4096, 10, 2048, 1}, 16.0f));

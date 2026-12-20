@@ -13,3 +13,6 @@
 bool ggml_cuda_should_use_mm_small_k(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
 void ggml_cuda_mul_mat_small_k(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
+// fuse the hyper-connection read (with the RMS norm after it) or write (with the rank-1 update) at node i; returns the nodes to skip
+int ggml_cuda_try_fuse_mm_small_k(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i);
